@@ -1,0 +1,116 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Что сделать"
+        type: choice
+        options:
+          - build
+          - create-key
+        default: build
+
+permissions:
+  contents: read
+
+jobs:
+  create-key:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'create-key'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Create signing key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          OLD_KEY: ${{ secrets.KEYSTORE_BASE64 }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" != "true" ]; then
+            echo "::error::Сделайте репозиторий приватным (Private), иначе ключ смогут скачать другие."
+            exit 1
+          fi
+          if [ -n "$OLD_KEY" ]; then
+            echo "::error::Секрет KEYSTORE_BASE64 уже есть. Новый ключ сломает обновления."
+            exit 1
+          fi
+          if [ ${#KEYSTORE_PASSWORD} -lt 6 ]; then
+            echo "::error::Добавьте секрет KEYSTORE_PASSWORD (минимум 6 символов)."
+            exit 1
+          fi
+          keytool -genkeypair -keystore release.p12 -storetype PKCS12 -alias keyboard \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=My Keyboard" \
+            -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD
+          base64 -w0 release.p12 > KEYSTORE_BASE64.txt
+
+      - name: Upload key (delete it after copying)
+        uses: actions/upload-artifact@v7
+        with:
+          name: signing-key
+          path: KEYSTORE_BASE64.txt
+          retention-days: 1
+
+  build:
+    if: github.event_name == 'push' || inputs.action == 'build'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Unpack project.zip
+        run: |
+          if [ -f project.zip ]; then
+            rm -rf app
+            unzip -o project.zip -x '.github/*'
+          fi
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Нет секретов KEYSTORE_BASE64 и KEYSTORE_PASSWORD. Сначала создайте ключ."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/release.p12"
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
+          cache-provider: basic
+
+      - name: Build APK
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.p12
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Check that there is no internet permission
+        run: |
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          "$AAPT" dump permissions app/build/outputs/apk/release/app-release.apk | tee permissions.txt
+          if grep -q "android.permission.INTERNET" permissions.txt; then
+            echo "::error::В APK появилось разрешение на интернет"
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: keyboard-apk-${{ github.run_number }}
+          path: app/build/outputs/apk/release/app-release.apk
